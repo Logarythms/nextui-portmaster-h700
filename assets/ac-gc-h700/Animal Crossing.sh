@@ -69,16 +69,46 @@ export LD_LIBRARY_PATH="/usr/lib32:$GT_AC_RUNTIME/libs.armhf:$GAMEDIR/libs.${DEV
 [ -d /usr/lib32/pipewire-0.3 ] && export PIPEWIRE_MODULE_DIR=/usr/lib32/pipewire-0.3
 export SDL_AUDIODRIVER=alsa   # GT-F45: stock SDL 2.0.12 can't parse a comma-list (pre-2.24) + NextUI has no PipeWire; force plain ALSA or SDL_Init aborts
 
-# gt-h700-alsa-armhf (F47): run_port routes every h700 port's ALSA "default"
-# through the pak's suspend-proxy plugin (ALSA_CONFIG_PATH -> /tmp/gt-asound.conf),
-# unless this port is sleep-blocklisted, in which case ALSA_CONFIG_PATH is unset
-# and this block is a no-op. That template's pcm_type.gt_suspend.lib line points
-# at the AARCH64 build of the plugin — AC's own 32-bit libasound.so.2
-# (libs.armhf/, loaded via LD_LIBRARY_PATH above) would dlopen it and fail on
-# ELF class mismatch, so snd_pcm_open("default") fails and AC launches silent.
-# Regenerate the same template with the armhf plugin build swapped in and
-# re-export ALSA_CONFIG_PATH to point at the armhf variant instead.
-if [ -n "${ALSA_CONFIG_PATH:-}" ] && [ -f "$PAK_DIR/files/gt-asound.conf" ]; then
+# gt-h700-alsa-armhf (F47): pipe raw S16_LE PCM via ALSA's built-in file plugin into native 64-bit aplay
+# falls back to libasound_module_pcm_gt_suspend.armhf.so when disconnected.
+BT_MAC=$(bluealsa-aplay -L 2>/dev/null | grep -oE '([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}' | head -n 1)
+if [ "$PLATFORM" = "h700" ] && [ -n "$BT_MAC" ]; then
+    BT_RATE=$(bluealsa-aplay -L 2>/dev/null | grep -oE '[0-9]{5} Hz' | awk '{print $1}' | head -n 1)
+    BT_RATE=${BT_RATE:-44100}
+
+    cat > /tmp/gt-asound-armhf.conf <<EOF
+ctl.hw {
+    @args [ CARD ]
+    @args.CARD { type string default 0 }
+    type hw
+    card \$CARD
+}
+
+pcm.null {
+    type null
+}
+
+pcm.!default {
+    type plug
+    slave {
+        pcm {
+            type file
+            slave.pcm "null"
+            file "| env -u LD_PRELOAD -u ALSA_CONFIG_PATH PYTHONHOME=$PAK_DIR LD_LIBRARY_PATH=$PAK_DIR/lib:/usr/lib:/lib nice -n -10 $PAK_DIR/bin/python3 -c 'import fcntl,os; os.read(0,65536); fcntl.fcntl(0,1031,16384); os.execvp(\"aplay\",[\"aplay\",\"-D\",\"bluealsa:DEV=$BT_MAC,PROFILE=a2dp\",\"-traw\",\"-fS16_LE\",\"-r$BT_RATE\",\"-c2\",\"-B60000\",\"-F15000\",\"-q\"])'"
+            format "raw"
+        }
+        format S16_LE
+        rate $BT_RATE
+        channels 2
+    }
+    hint {
+        show on
+        description "NextUI Bluetooth raw pipe"
+    }
+}
+EOF
+    export ALSA_CONFIG_PATH=/tmp/gt-asound-armhf.conf
+elif [ -n "${ALSA_CONFIG_PATH:-}" ] && [ -f "$PAK_DIR/files/gt-asound.conf" ]; then
     sed -e "s|@PAK_DIR@|$PAK_DIR|g" \
         -e "s|libasound_module_pcm_gt_suspend\.so|libasound_module_pcm_gt_suspend.armhf.so|" \
         "$PAK_DIR/files/gt-asound.conf" > /tmp/gt-asound-armhf.conf
